@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import emailjs from '@emailjs/browser';
@@ -28,7 +28,42 @@ function obtenerBaseUrlPublica(): string {
   return '';
 }
 
-type Tab = 'resumen' | 'ordenes' | 'postulaciones' | 'sindicatos' | 'usuarios' | 'activaciones';
+function SnoverusMark({ size = 36 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 36 36"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className="shrink-0"
+    >
+      <defs>
+        <linearGradient id="snvSaGold" x1="2" y1="2" x2="34" y2="34" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#f3c64f" />
+          <stop offset="1" stopColor="#c9940a" />
+        </linearGradient>
+      </defs>
+      <rect width="36" height="36" rx="9" fill="url(#snvSaGold)" />
+      <path
+        d="M23.5 12.2C22.4 10.9 20.5 10.2 18.2 10.2C14.7 10.2 12.5 11.9 12.5 14.3C12.5 16.9 14.9 17.8 18.4 18.6C21.3 19.3 22.8 20.1 22.8 21.8C22.8 23.4 21.1 24.5 18.4 24.5C16.1 24.5 14.2 23.7 13 22.3"
+        stroke="#0b0d12"
+        strokeWidth="3.2"
+        strokeLinecap="round"
+      />
+      <circle cx="25.5" cy="11.5" r="2" fill="#0b0d12" />
+    </svg>
+  );
+}
+
+type Tab =
+  | 'resumen'
+  | 'ordenes'
+  | 'postulaciones'
+  | 'auditoria'
+  | 'sindicatos'
+  | 'usuarios'
+  | 'activaciones';
 
 type EstadoOrden =
   | 'Pendiente'
@@ -64,6 +99,24 @@ interface OrdenPlan {
   fecha_aprobacion_pago?: string;
   fecha_activacion?: string;
   created_at: string;
+}
+
+interface AuditLog {
+  id: number;
+  created_at: string;
+  sindicato_id: number | null;
+  sindicato_nombre: string | null;
+  actor_id: string | null;
+  actor_nombre: string;
+  actor_email: string | null;
+  actor_rol: string;
+  tabla: string;
+  modulo: string;
+  accion: 'INSERT' | 'UPDATE' | 'DELETE';
+  registro_id: string | null;
+  resumen: string;
+  datos_anteriores: Record<string, any> | null;
+  datos_nuevos: Record<string, any> | null;
 }
 
 interface CredencialesEmitidas {
@@ -108,6 +161,28 @@ function formatRutInputSinPuntos(value: string): string {
   const clean = value.replace(/[^0-9kK]/g, '').toUpperCase().slice(0, 9);
   if (clean.length <= 1) return clean;
   return `${clean.slice(0, -1)}-${clean.slice(-1)}`;
+}
+
+function obtenerDiferencias(
+  antes: Record<string, any> | null,
+  despues: Record<string, any> | null
+): Array<{ campo: string; antes: any; despues: any }> {
+  const keys = Array.from(
+    new Set([...Object.keys(antes || {}), ...Object.keys(despues || {})])
+  );
+  return keys
+    .filter((k) => JSON.stringify(antes?.[k]) !== JSON.stringify(despues?.[k]))
+    .map((campo) => ({
+      campo,
+      antes: antes?.[campo],
+      despues: despues?.[campo],
+    }));
+}
+
+function formatearValorAudit(val: any): string {
+  if (val === null || val === undefined) return '—';
+  if (typeof val === 'object') return JSON.stringify(val);
+  return String(val);
 }
 
 function obtenerEstiloEstado(estado: string) {
@@ -194,6 +269,17 @@ export default function SuperAdminPanel() {
   const [notificacionesSA, setNotificacionesSA] = useState<any[]>([]);
   const [asistencias, setAsistencias] = useState<any[]>([]);
   const [actualizando, setActualizando] = useState(false);
+
+  // Estados del Auditor Global Multi-Tenant (audit_logs)
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [auditTablaPendiente, setAuditTablaPendiente] = useState(false);
+  const [auditEnVivo, setAuditEnVivo] = useState(false);
+  const [auditExpandidoId, setAuditExpandidoId] = useState<number | null>(null);
+  const [filtroAuditSindicato, setFiltroAuditSindicato] = useState<string>('todos');
+  const [filtroAuditModulo, setFiltroAuditModulo] = useState<string>('todos');
+  const [filtroAuditAccion, setFiltroAuditAccion] = useState<string>('todas');
+  const [filtroAuditRol, setFiltroAuditRol] = useState<string>('todos');
+  const [busquedaAudit, setBusquedaAudit] = useState('');
 
   // Filtros Órdenes y Usuarios
   const [filtroEstadoOrden, setFiltroEstadoOrden] = useState<string>('Todos');
@@ -282,7 +368,7 @@ export default function SuperAdminPanel() {
         const supabase = createClient();
         const uid = saUserId || superAdmin?.id;
 
-        const [sindRes, usrRes, ordRes, postRes, asistRes, notifRes] = await Promise.all([
+        const [sindRes, usrRes, ordRes, postRes, asistRes, notifRes, auditRes] = await Promise.all([
           supabase.from('sindicatos').select('*').order('id', { ascending: true }),
           supabase.from('profiles').select('*').order('created_at', { ascending: false }),
           supabase.from('solicitudes_planes').select('*').order('created_at', { ascending: false }),
@@ -300,6 +386,11 @@ export default function SuperAdminPanel() {
                 .order('created_at', { ascending: false })
                 .limit(20)
             : Promise.resolve({ data: [] }),
+          supabase
+            .from('audit_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(250),
         ]);
 
         if (Array.isArray(sindRes.data)) setSindicatos(sindRes.data);
@@ -308,6 +399,13 @@ export default function SuperAdminPanel() {
         if (Array.isArray(postRes.data)) setPostulaciones(postRes.data);
         if (Array.isArray(asistRes.data)) setAsistencias(asistRes.data);
         if (Array.isArray(notifRes.data)) setNotificacionesSA(notifRes.data);
+
+        if (auditRes.error) {
+          setAuditTablaPendiente(true);
+        } else if (Array.isArray(auditRes.data)) {
+          setAuditTablaPendiente(false);
+          setAuditLogs(auditRes.data as AuditLog[]);
+        }
       } finally {
         setActualizando(false);
       }
@@ -349,7 +447,7 @@ export default function SuperAdminPanel() {
       setValidando(false);
       await cargarDatos(user.id);
 
-      // Actualización en tiempo real para órdenes, sindicatos, postulaciones y notificaciones
+      // Actualización en tiempo real para órdenes, sindicatos, postulaciones, notificaciones y auditoría
       rtChannel = supabase
         .channel(`sa-live-${Date.now()}`)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'solicitudes_planes' }, () =>
@@ -367,7 +465,14 @@ export default function SuperAdminPanel() {
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notificaciones' }, () =>
           cargarDatos(user.id)
         )
-        .subscribe();
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'audit_logs' }, (payload) => {
+          const nuevo = payload.new as AuditLog;
+          setAuditTablaPendiente(false);
+          setAuditLogs((prev) => [nuevo, ...prev.slice(0, 299)]);
+        })
+        .subscribe((status) => {
+          setAuditEnVivo(status === 'SUBSCRIBED');
+        });
     };
 
     iniciar();
@@ -868,9 +973,99 @@ export default function SuperAdminPanel() {
   const handleLogout = async () => {
     const supabase = createClient();
     await supabase.auth.signOut();
+    localStorage.removeItem('sindicato_activo');
     document.cookie = 'sb-sindicato-session=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;';
     document.cookie = 'sb-sindicato-rol=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;';
     router.push('/');
+  };
+
+  // --- FILTROS Y EXPORTACIÓN DEL AUDITOR GLOBAL ---
+  const modulosAuditUnicos = useMemo(
+    () => Array.from(new Set(auditLogs.map((l) => l.modulo))).sort(),
+    [auditLogs]
+  );
+
+  const auditLogsFiltrados = useMemo(() => {
+    const q = busquedaAudit.trim().toLowerCase();
+    return auditLogs.filter((log) => {
+      if (filtroAuditSindicato !== 'todos') {
+        if (filtroAuditSindicato === 'global' && log.sindicato_id !== null) return false;
+        if (
+          filtroAuditSindicato !== 'global' &&
+          String(log.sindicato_id) !== filtroAuditSindicato
+        ) {
+          return false;
+        }
+      }
+      if (filtroAuditModulo !== 'todos' && log.modulo !== filtroAuditModulo) return false;
+      if (filtroAuditAccion !== 'todas' && log.accion !== filtroAuditAccion) return false;
+      if (filtroAuditRol !== 'todos' && log.actor_rol !== filtroAuditRol) return false;
+
+      if (q) {
+        const texto = [
+          log.actor_nombre,
+          log.actor_email,
+          log.sindicato_nombre,
+          log.modulo,
+          log.resumen,
+          log.registro_id,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!texto.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    auditLogs,
+    filtroAuditSindicato,
+    filtroAuditModulo,
+    filtroAuditAccion,
+    filtroAuditRol,
+    busquedaAudit,
+  ]);
+
+  const exportarAuditoriaCSV = () => {
+    const encabezados = [
+      'ID',
+      'Fecha',
+      'Sindicato ID',
+      'Sindicato',
+      'Usuario',
+      'Correo',
+      'Rol',
+      'Módulo',
+      'Acción',
+      'Resumen',
+    ];
+    const filas = auditLogsFiltrados.map((l) => [
+      l.id,
+      new Date(l.created_at).toLocaleString('es-CL'),
+      l.sindicato_id ?? 'Global',
+      l.sindicato_nombre || 'Global SaaS',
+      l.actor_nombre,
+      l.actor_email || '',
+      l.actor_rol,
+      l.modulo,
+      l.accion,
+      l.resumen,
+    ]);
+
+    const csv = [encabezados, ...filas]
+      .map((row) =>
+        row.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(',')
+      )
+      .join('\n');
+
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `snoverus_auditoria_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notificar(`CSV exportado con ${auditLogsFiltrados.length} movimientos.`);
   };
 
   if (!mounted || validando) {
@@ -974,6 +1169,13 @@ export default function SuperAdminPanel() {
       badge: postPendientes.length,
       badgeColor: 'bg-emerald-400 text-[#06231a]',
     },
+    {
+      id: 'auditoria',
+      titulo: 'Auditoría Global',
+      subtitulo: 'Movimientos en vivo',
+      badge: auditLogs.length > 0 ? auditLogs.length : undefined,
+      badgeColor: 'bg-sky-400/20 text-sky-300 border border-sky-400/40',
+    },
     { id: 'resumen', titulo: 'Resumen General', subtitulo: 'Números y gráficos simples' },
     { id: 'sindicatos', titulo: 'Sindicatos', subtitulo: `${sindicatos.length} organizaciones` },
     { id: 'usuarios', titulo: 'Usuarios', subtitulo: `${usuarios.length} cuentas registradas` },
@@ -1015,12 +1217,10 @@ export default function SuperAdminPanel() {
           <div>
             <div className="px-5 py-5 border-b border-[#232a3b] flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-xl bg-[#e5b32a] text-[#0b0e14] font-bold text-sm flex items-center justify-center shrink-0">
-                  PYC
-                </div>
+                <SnoverusMark size={38} />
                 <div className="min-w-0">
                   <h1 className="text-base font-semibold text-white leading-tight truncate">
-                    Panel SuperAdmin
+                    Snoverus<span className="text-[#e5b32a] text-[10px] align-super ml-0.5">®</span> · SuperAdmin
                   </h1>
                   <p className="text-xs text-slate-400 truncate mt-0.5">
                     {superAdmin?.email}
@@ -1094,10 +1294,10 @@ export default function SuperAdminPanel() {
             <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#232a3b]">
               <div>
                 <p className="text-xs font-semibold uppercase tracking-wider text-[#e5b32a]">
-                  Sindicato PYC · Administración Central
+                  Snoverus® · Administración Central SaaS
                 </p>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Los datos se actualizan solos cuando entra un pago, una postulación o se activa un sindicato.
+                  Los datos y la auditoría se actualizan en tiempo real cuando ocurre un movimiento en cualquier sindicato.
                 </p>
               </div>
               <button
@@ -1384,7 +1584,7 @@ export default function SuperAdminPanel() {
             )}
 
             {/* ==============================================================
-                SECCIÓN 2 (NUEVA): POSTULACIONES DE SOCIOS Y DIRECTIVOS (GLOBAL)
+                SECCIÓN 2: POSTULACIONES DE SOCIOS Y DIRECTIVOS (GLOBAL)
                ============================================================== */}
             {tab === 'postulaciones' && (
               <div className="space-y-6">
@@ -1437,7 +1637,6 @@ export default function SuperAdminPanel() {
                   </div>
                 )}
 
-                {/* Guía rápida 3 pasos */}
                 <div className="bg-[#121722] border border-[#252e42] rounded-2xl p-4 sm:p-5 grid grid-cols-1 md:grid-cols-3 gap-4">
                   <div className="flex items-start gap-3">
                     <span className="w-7 h-7 rounded-lg bg-[#e5b32a]/20 text-[#e5b32a] font-bold text-xs flex items-center justify-center shrink-0">
@@ -1474,7 +1673,6 @@ export default function SuperAdminPanel() {
                   </div>
                 </div>
 
-                {/* Filtros: Estado + Sindicato + Buscador */}
                 <div className="flex flex-col gap-3">
                   <div className="flex flex-wrap gap-2">
                     {(
@@ -1524,7 +1722,6 @@ export default function SuperAdminPanel() {
                   </div>
                 </div>
 
-                {/* Listado de tarjetas */}
                 <div className="space-y-4">
                   {postulacionesFiltradas.length === 0 ? (
                     <div className="bg-[#121722] border border-[#252e42] rounded-2xl p-10 text-center space-y-2">
@@ -1689,7 +1886,287 @@ export default function SuperAdminPanel() {
             )}
 
             {/* ==============================================================
-                SECCIÓN 3: RESUMEN GENERAL
+                SECCIÓN 3 (NUEVA): AUDITORÍA GLOBAL MULTI-TENANT EN VIVO
+               ============================================================== */}
+            {tab === 'auditoria' && (
+              <div className="space-y-6">
+                <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <h2 className="text-2xl font-bold text-white">Auditor de Movimientos</h2>
+                      <span
+                        className={`inline-flex items-center gap-1.5 text-[11px] font-mono uppercase px-2.5 py-0.5 rounded-full border ${
+                          auditEnVivo && !auditTablaPendiente
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            : 'bg-slate-800 text-slate-400 border-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            auditEnVivo && !auditTablaPendiente
+                              ? 'bg-emerald-400 animate-pulse'
+                              : 'bg-slate-500'
+                          }`}
+                        />
+                        {auditTablaPendiente
+                          ? 'SQL pendiente'
+                          : auditEnVivo
+                          ? 'En vivo'
+                          : 'Conectando'}
+                      </span>
+                    </div>
+                    <p className="text-sm text-slate-300 mt-1">
+                      Bitácora inmutable de acciones realizadas por socios, directivos y superadmins en todos los sindicatos.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={exportarAuditoriaCSV}
+                    disabled={auditLogsFiltrados.length === 0}
+                    className="px-4 py-2.5 rounded-xl bg-[#e5b32a] hover:bg-[#f0c038] disabled:opacity-40 text-[#0b0e14] text-sm font-bold cursor-pointer shrink-0"
+                  >
+                    Exportar CSV ({auditLogsFiltrados.length})
+                  </button>
+                </header>
+
+                {auditTablaPendiente ? (
+                  <div className="bg-[#121722] border border-amber-500/40 rounded-2xl p-6 space-y-2">
+                    <p className="text-base font-bold text-amber-200">
+                      Falta activar la tabla de auditoría en Supabase
+                    </p>
+                    <p className="text-sm text-slate-300 leading-relaxed">
+                      Ejecuta el script SQL de <code className="font-mono text-[#e5b32a]">public.audit_logs</code> y los triggers en <strong>Supabase → SQL Editor</strong>. Apenas lo ejecutes, todos los movimientos de la plataforma aparecerán aquí en tiempo real.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {/* Mini KPIs de auditoría */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div className="bg-[#121722] border border-[#252e42] rounded-xl p-4">
+                        <p className="text-xs text-slate-400">Eventos filtrados</p>
+                        <p className="text-2xl font-bold text-white font-mono mt-1">
+                          {auditLogsFiltrados.length}
+                        </p>
+                      </div>
+                      <div className="bg-[#121722] border border-[#252e42] rounded-xl p-4">
+                        <p className="text-xs text-slate-400">Creaciones</p>
+                        <p className="text-2xl font-bold text-emerald-400 font-mono mt-1">
+                          {auditLogsFiltrados.filter((l) => l.accion === 'INSERT').length}
+                        </p>
+                      </div>
+                      <div className="bg-[#121722] border border-[#252e42] rounded-xl p-4">
+                        <p className="text-xs text-slate-400">Ediciones</p>
+                        <p className="text-2xl font-bold text-amber-300 font-mono mt-1">
+                          {auditLogsFiltrados.filter((l) => l.accion === 'UPDATE').length}
+                        </p>
+                      </div>
+                      <div className="bg-[#121722] border border-[#252e42] rounded-xl p-4">
+                        <p className="text-xs text-slate-400">Eliminaciones</p>
+                        <p className="text-2xl font-bold text-rose-400 font-mono mt-1">
+                          {auditLogsFiltrados.filter((l) => l.accion === 'DELETE').length}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Barra de filtros */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 bg-[#121722] border border-[#252e42] rounded-2xl p-4">
+                      <select
+                        value={filtroAuditSindicato}
+                        onChange={(e) => setFiltroAuditSindicato(e.target.value)}
+                        className="bg-[#0b0e14] border border-[#2c354b] rounded-xl px-3 py-2 text-xs text-white cursor-pointer"
+                      >
+                        <option value="todos">Todos los sindicatos</option>
+                        <option value="global">Global SaaS</option>
+                        {sindicatos.map((s) => (
+                          <option key={s.id} value={String(s.id)}>
+                            #{s.id} {s.nombre}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        value={filtroAuditModulo}
+                        onChange={(e) => setFiltroAuditModulo(e.target.value)}
+                        className="bg-[#0b0e14] border border-[#2c354b] rounded-xl px-3 py-2 text-xs text-white cursor-pointer"
+                      >
+                        <option value="todos">Todos los módulos</option>
+                        {modulosAuditUnicos.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        value={filtroAuditAccion}
+                        onChange={(e) => setFiltroAuditAccion(e.target.value)}
+                        className="bg-[#0b0e14] border border-[#2c354b] rounded-xl px-3 py-2 text-xs text-white cursor-pointer"
+                      >
+                        <option value="todas">Todas las acciones</option>
+                        <option value="INSERT">Creaciones (INSERT)</option>
+                        <option value="UPDATE">Ediciones (UPDATE)</option>
+                        <option value="DELETE">Eliminaciones (DELETE)</option>
+                      </select>
+
+                      <select
+                        value={filtroAuditRol}
+                        onChange={(e) => setFiltroAuditRol(e.target.value)}
+                        className="bg-[#0b0e14] border border-[#2c354b] rounded-xl px-3 py-2 text-xs text-white cursor-pointer"
+                      >
+                        <option value="todos">Todos los roles</option>
+                        <option value="superadmin">SuperAdmin</option>
+                        <option value="admin">Admin / Directiva</option>
+                        <option value="socio">Socio</option>
+                        <option value="sistema">Sistema / Público</option>
+                      </select>
+
+                      <input
+                        type="text"
+                        value={busquedaAudit}
+                        onChange={(e) => setBusquedaAudit(e.target.value)}
+                        placeholder="Buscar usuario, correo o detalle..."
+                        className="bg-[#0b0e14] border border-[#2c354b] rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-[#e5b32a]"
+                      />
+                    </div>
+
+                    {/* Lista de eventos */}
+                    <div className="bg-[#121722] border border-[#252e42] rounded-2xl overflow-hidden">
+                      {auditLogsFiltrados.length === 0 ? (
+                        <div className="p-10 text-center space-y-1.5">
+                          <p className="text-sm font-semibold text-white">
+                            Sin movimientos para los filtros seleccionados
+                          </p>
+                          <p className="text-xs text-slate-400">
+                            Apenas un usuario o directivo cree, edite o elimine un registro, aparecerá aquí en vivo.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-[#1f2637]">
+                          {auditLogsFiltrados.map((log) => {
+                            const abierto = auditExpandidoId === log.id;
+                            const diffs =
+                              abierto && log.accion === 'UPDATE'
+                                ? obtenerDiferencias(log.datos_anteriores, log.datos_nuevos)
+                                : [];
+
+                            const badgeAccion =
+                              log.accion === 'INSERT'
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                : log.accion === 'UPDATE'
+                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                : 'bg-rose-500/15 text-rose-300 border-rose-500/35';
+
+                            const labelAccion =
+                              log.accion === 'INSERT'
+                                ? 'CREACIÓN'
+                                : log.accion === 'UPDATE'
+                                ? 'EDICIÓN'
+                                : 'ELIMINACIÓN';
+
+                            return (
+                              <div key={log.id} className="p-4 sm:p-5 hover:bg-white/[0.02] transition-colors">
+                                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                                  <div className="space-y-1.5 min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span
+                                        className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${badgeAccion}`}
+                                      >
+                                        {labelAccion}
+                                      </span>
+                                      <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[#e5b32a]/10 border border-[#e5b32a]/30 text-[#f3c64f]">
+                                        {log.sindicato_id ? `#${log.sindicato_id} ` : ''}
+                                        {log.sindicato_nombre || 'Global SaaS'}
+                                      </span>
+                                      <span className="text-[11px] font-medium text-slate-300 bg-[#1c2334] px-2 py-0.5 rounded">
+                                        {log.modulo}
+                                      </span>
+                                    </div>
+
+                                    <p className="text-sm font-semibold text-white break-words">
+                                      {log.resumen}
+                                    </p>
+
+                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+                                      <span>
+                                        Actor: <strong className="text-slate-200">{log.actor_nombre}</strong>
+                                      </span>
+                                      {log.actor_email && (
+                                        <span className="font-mono break-all">{log.actor_email}</span>
+                                      )}
+                                      <span className="uppercase font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#1c2334] text-slate-300">
+                                        {log.actor_rol}
+                                      </span>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
+                                    <span className="text-xs font-mono text-slate-400">
+                                      {new Date(log.created_at).toLocaleString('es-CL')}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setAuditExpandidoId(abierto ? null : log.id)}
+                                      className="text-xs font-semibold text-[#e5b32a] hover:underline cursor-pointer"
+                                    >
+                                      {abierto ? 'Ocultar detalle ▲' : 'Ver cambios ▼'}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {abierto && (
+                                  <div className="mt-3 pt-3 border-t border-[#20283a] text-xs space-y-2">
+                                    {log.accion === 'UPDATE' && diffs.length > 0 ? (
+                                      <div className="overflow-x-auto rounded-xl border border-[#252e42] bg-[#0b0e14]">
+                                        <table className="w-full text-left text-[11px] font-mono">
+                                          <thead className="bg-white/[0.04] text-slate-400">
+                                            <tr>
+                                              <th className="p-2.5">Campo</th>
+                                              <th className="p-2.5">Antes</th>
+                                              <th className="p-2.5">Después</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-[#1c2334]">
+                                            {diffs.map((d) => (
+                                              <tr key={d.campo}>
+                                                <td className="p-2.5 text-slate-300 font-semibold">
+                                                  {d.campo}
+                                                </td>
+                                                <td className="p-2.5 text-rose-300 break-all">
+                                                  {formatearValorAudit(d.antes)}
+                                                </td>
+                                                <td className="p-2.5 text-emerald-300 break-all">
+                                                  {formatearValorAudit(d.despues)}
+                                                </td>
+                                              </tr>
+                                            ))}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    ) : (
+                                      <pre className="p-3 rounded-xl bg-[#0b0e14] border border-[#252e42] text-[11px] text-slate-300 overflow-x-auto max-h-64">
+                                        {JSON.stringify(
+                                          log.datos_nuevos || log.datos_anteriores,
+                                          null,
+                                          2
+                                        )}
+                                      </pre>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* ==============================================================
+                SECCIÓN 4: RESUMEN GENERAL
                ============================================================== */}
             {tab === 'resumen' && (
               <div className="space-y-6">
@@ -1800,7 +2277,7 @@ export default function SuperAdminPanel() {
             )}
 
             {/* ==============================================================
-                SECCIÓN 4: SINDICATOS
+                SECCIÓN 5: SINDICATOS
                ============================================================== */}
             {tab === 'sindicatos' && (
               <div className="space-y-6">
@@ -1878,6 +2355,16 @@ export default function SuperAdminPanel() {
                           <button
                             type="button"
                             onClick={() => {
+                              setFiltroAuditSindicato(String(s.id));
+                              setTab('auditoria');
+                            }}
+                            className="px-3.5 py-2 rounded-lg bg-[#e5b32a]/15 hover:bg-[#e5b32a]/25 border border-[#e5b32a]/35 text-[#f3c64f] text-xs font-semibold cursor-pointer"
+                          >
+                            Ver auditoría
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
                               setEditSindicatoId(s.id);
                               setFormSindicato({
                                 nombre: s.nombre,
@@ -1907,7 +2394,7 @@ export default function SuperAdminPanel() {
             )}
 
             {/* ==============================================================
-                SECCIÓN 5: USUARIOS
+                SECCIÓN 6: USUARIOS
                ============================================================== */}
             {tab === 'usuarios' && (
               <div className="space-y-6">
@@ -1988,7 +2475,7 @@ export default function SuperAdminPanel() {
             )}
 
             {/* ==============================================================
-                SECCIÓN 6: ACTIVACIONES Y REGISTRO DE EVENTOS
+                SECCIÓN 7: ACTIVACIONES Y REGISTRO DE EVENTOS
                ============================================================== */}
             {tab === 'activaciones' && (
               <div className="space-y-6">

@@ -1,0 +1,74 @@
+[1mdiff --git a/snoverus-app/src/app/dashboard/admin/page.tsx b/snoverus-app/src/app/dashboard/admin/page.tsx[m
+[1mindex bf10a03..315b920 100644[m
+[1m--- a/snoverus-app/src/app/dashboard/admin/page.tsx[m
+[1m+++ b/snoverus-app/src/app/dashboard/admin/page.tsx[m
+[36m@@ -5,6 +5,7 @@[m [mimport { useRouter } from 'next/navigation';[m
+ import Link from 'next/link';[m
+ import { createClient } from '../../lib/supabase';[m
+ import { motion, AnimatePresence } from 'framer-motion';[m
+[32m+[m[32mimport TendenciasSindicato from './TendenciasSindicato';[m
+ [m
+ const Icons = {[m
+   Chart: () => ([m
+[36m@@ -1299,12 +1300,19 @@[m [mexport default function AdminPanel() {[m
+     );[m
+   }[m
+ [m
+[32m+[m[32m  // Una asistencia pertenece a una asamblea por su asamblea_id (migración 001).[m
+[32m+[m[32m  // Si el registro es antiguo y no tiene asamblea_id, se compara por título como antes.[m
+[32m+[m[32m  const perteneceAAsamblea = (asistencia: any, asamblea: any) =>[m
+[32m+[m[32m    asistencia.asamblea_id != null[m
+[32m+[m[32m      ? Number(asistencia.asamblea_id) === Number(asamblea.id)[m
+[32m+[m[32m      : asistencia.asamblea_titulo?.trim().toLowerCase() === asamblea.titulo?.trim().toLowerCase();[m
+[32m+[m
+   // --- CÁLCULO DE MÉTRICAS Y FILTROS DEL PADRÓN DE POSTULACIONES ---[m
+   const postulacionesPendientesCount = todasPostulacionesSind.filter([m
+     (p) => String(p.estado || 'Pendiente').toLowerCase() === 'pendiente'[m
+   ).length;[m
+   const postulacionesAprobadasCount = todasPostulacionesSind.filter([m
+[31m-    (p) => String(p.estado || '').toLowerCase() === 'aceptada'[m
+[32m+[m[32m    (p) => ['aceptada', 'aprobada'].includes(String(p.estado || '').toLowerCase())[m
+   ).length;[m
+   const postulacionesRechazadasCount = todasPostulacionesSind.filter([m
+     (p) => String(p.estado || '').toLowerCase() === 'rechazada'[m
+[36m@@ -1313,7 +1321,7 @@[m [mexport default function AdminPanel() {[m
+   const postulacionesMostradas = todasPostulacionesSind.filter((p) => {[m
+     const est = String(p.estado || 'Pendiente').toLowerCase();[m
+     if (filtroEstadoPostulacion === 'pendientes') return est === 'pendiente';[m
+[31m-    if (filtroEstadoPostulacion === 'aprobadas') return est === 'aceptada';[m
+[32m+[m[32m    if (filtroEstadoPostulacion === 'aprobadas') return est === 'aceptada' || est === 'aprobada';[m
+     if (filtroEstadoPostulacion === 'rechazadas') return est === 'rechazada';[m
+     return true;[m
+   });[m
+[36m@@ -2013,9 +2021,7 @@[m [mexport default function AdminPanel() {[m
+                   ) : ([m
+                     <div className="space-y-3.5">[m
+                       {historialAsambleas.slice(0, 6).map((asam) => {[m
+[31m-                        const asistentesSesion = asistenciaRegistros.filter([m
+[31m-                          (a) => a.asamblea_titulo?.trim().toLowerCase() === asam.titulo?.trim().toLowerCase()[m
+[31m-                        );[m
+[32m+[m[32m                        const asistentesSesion = asistenciaRegistros.filter((a) => perteneceAAsamblea(a, asam));[m
+                         const enSala = asistentesSesion.filter((a) => !a.hora_salida).length;[m
+                         const pctQuorum =[m
+                           totalSocios > 0[m
+[36m@@ -2104,6 +2110,9 @@[m [mexport default function AdminPanel() {[m
+                   </div>[m
+                 </div>[m
+               </div>[m
+[32m+[m
+[32m+[m[32m              {/* TENDENCIAS MES A MES (funciones reporte_* de la migración 002) */}[m
+[32m+[m[32m              <TendenciasSindicato sindicatoId={idSindicatoActual} />[m
+             </div>[m
+           )}[m
+ [m
+[36m@@ -2262,9 +2271,7 @@[m [mexport default function AdminPanel() {[m
+                   </div>[m
+                 ) : ([m
+                   historialAsambleas.map((asam) => {[m
+[31m-                    const asistentes = asistenciaRegistros.filter([m
+[31m-                      (a) => a.asamblea_titulo?.trim().toLowerCase() === asam.titulo?.trim().toLowerCase()[m
+[31m-                    );[m
+[32m+[m[32m                    const asistentes = asistenciaRegistros.filter((a) => perteneceAAsamblea(a, asam));[m
+ [m
+                     return ([m
+                       <div key={asam.id} className="bg-[#131c2e] border border-slate-800 rounded-3xl p-5 shadow-xl space-y-4">[m
